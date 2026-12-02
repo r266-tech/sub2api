@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -22,6 +24,8 @@ const chatRetrySuccess = `data: {"type":"response.output_text.delta","delta":"re
 type chatPreambleRetryUpstream struct {
 	service.HTTPUpstream
 	bodies     []string
+	statuses   []int
+	firstBody  io.ReadCloser
 	accountIDs []int64
 	onFirst    func()
 }
@@ -35,11 +39,72 @@ func (u *chatPreambleRetryUpstream) Do(_ *http.Request, _ string, accountID int6
 	if idx >= len(u.bodies) {
 		idx = len(u.bodies) - 1
 	}
+	body := io.NopCloser(strings.NewReader(u.bodies[idx]))
+	if len(u.accountIDs) == 1 && u.firstBody != nil {
+		body = u.firstBody
+	}
+	status := http.StatusOK
+	if idx < len(u.statuses) {
+		status = u.statuses[idx]
+	}
 	return &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(strings.NewReader(u.bodies[idx])),
+		StatusCode: status,
+		Header: http.Header{
+			"Content-Type": {"text/event-stream"},
+			"X-Request-Id": {"upstream-attempt"},
+		},
+		Body: body,
 	}, nil
+}
+
+func TestChatPreambleRetryAfterKeepalive(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantText  string
+		wantRoles int
+	}{
+		{name: "successful retry", status: http.StatusOK, body: chatRetryCreated + chatRetrySuccess, wantText: "recovered", wantRoles: 1},
+		{name: "retry returns HTTP error", status: http.StatusBadRequest, body: `{"error":{"message":"invalid chat parameter"}}`, wantText: "invalid chat parameter"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &chatPreambleRetryUpstream{
+				bodies:   []string{"", tc.body},
+				statuses: []int{http.StatusOK, tc.status},
+			}
+			h := newOpenAIResponsesFailoverTestHandler(t, upstream)
+			h.cfg.Gateway.StreamKeepaliveInterval = 1
+			synctest.Test(t, func(t *testing.T) {
+				reader, writer := io.Pipe()
+				defer func() { _ = reader.Close() }()
+				upstream.firstBody = reader
+				go func() {
+					defer func() { _ = writer.Close() }()
+					time.Sleep(1500 * time.Millisecond)
+					_, _ = io.WriteString(writer, chatRetryCreated+chatRetryOverload)
+				}()
+				c, rec := newOpenAIResponsesFailoverTestContext(t, nil)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6-astra","messages":[{"role":"user","content":"hello"}],"stream":true}`))
+				c.Request.Header.Set("Content-Type", "application/json")
+				h.ChatCompletions(c)
+
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Equal(t, "text/event-stream", rec.Result().Header.Get("Content-Type"))
+				body := rec.Body.String()
+				require.True(t, strings.HasPrefix(body, ":\n\n"), "the slow first event must not suppress keepalive")
+				require.Len(t, upstream.accountIDs, 2)
+				require.Empty(t, rec.Result().Header.Get("X-Request-Id"))
+				require.NotContains(t, body, "overloaded")
+				require.Contains(t, body, tc.wantText)
+				require.Equal(t, tc.wantRoles, strings.Count(body, `"role":"assistant"`))
+				require.Equal(t, 1, strings.Count(body, "data: [DONE]"))
+				if tc.status != http.StatusOK {
+					require.Contains(t, body, `data: {"error":`)
+				}
+			})
+		})
+	}
 }
 
 func TestChatPreambleRetry(t *testing.T) {
