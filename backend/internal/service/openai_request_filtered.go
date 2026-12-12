@@ -152,7 +152,7 @@ func isOpenAIRequestFiltered(body []byte) bool {
 	}
 	param := e.Get("param")
 	wrapped := typ.Str == "new_api_error" && requestFilteredMessage.MatchString(msg.Str)
-	if param.Type != gjson.Null && !(wrapped && param.Type == gjson.String && param.Str == "") {
+	if param.Type != gjson.Null && (!wrapped || param.Type != gjson.String || param.Str != "") {
 		return false
 	}
 	if code.Str == "request_rejected" {
